@@ -1,4 +1,5 @@
 # smlc — The Spatial-ML Compiler
+<img width="1536" height="1024" alt="image" src="https://github.com/user-attachments/assets/d04d3de4-6df2-4962-a46b-c3fcb9b44920" />
 
 A research-grade, self-contained compiler for **Spatial-ML**, a statically
 typed systems language in which memory is an integer coordinate lattice.
