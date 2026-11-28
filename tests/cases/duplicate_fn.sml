@@ -1,0 +1,12 @@
+// EXPECT: duplicate function
+fn helper() -> i64 {
+  return 1;
+}
+
+fn helper() -> i64 {
+  return 2;
+}
+
+fn @main() -> i64 {
+  return 0;
+}

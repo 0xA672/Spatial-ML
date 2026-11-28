@@ -1,0 +1,20 @@
+
+### arithmetic  (tools/bench.sml)
+level      IR  IR-opt    asm  median(ms)   min(ms)  specialized
+-O0       110      79    334        4.00      3.99           no
+-O1       110      79    334        4.98      3.98           no
+-O2       110      79    368        5.01      4.92          yes
+-O3       110      79    368        4.99      4.00          yes
+-Os       110      79    334        4.00      3.97           no
+  speedup O0/O3: 0.802x
+  speedup O1/O2 (specialization): 0.994x
+
+### query-dense  (tools/bench_spatial.sml)
+level      IR  IR-opt    asm  median(ms)   min(ms)  specialized
+-O0       106      76    321       26.96     24.99           no
+-O1       106      76    321       25.98     24.96           no
+-O2       106      76    333       21.00     20.99          yes
+-O3       106      76    333       21.02     20.91          yes
+-Os       106      76    321       25.00     24.00           no
+  speedup O0/O3: 1.283x
+  speedup O1/O2 (specialization): 1.237x
