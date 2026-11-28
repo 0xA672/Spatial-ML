@@ -33,12 +33,21 @@ Output:
   --emit-ir-opt  dump SSA IR after optimization
   --emit-asm     print the generated x86-64 assembly
   --stats        print optimization and codegen statistics
-  --verify       verify SSA IR (default)
+  --verify       verify SSA IR after every pass (default)
   --no-verify    skip IR verification
   --run          execute the produced program and print its output
   --runtime-dir <dir>   directory containing the C runtime sources
   -v, --verbose  verbose driver trace
   -Werror        treat warnings as errors
+  --force-spatial-specialize  bypass the query-specialization cost model
+
+LLVM backend (optional; needs clang/LLVM on the TARGET machine only):
+  --emit-llvm    emit LLVM IR into <input>.ll, no toolchain invoked
+  --llvm         compile through clang/LLVM instead of GNU as
+  --llvm-opt <flag>     optimisation flag for clang (default: -O2)
+  --llvm-cc <path>      compiler used to lower .ll (default: clang)
+  --llvm-typed-pointers use i8* instead of opaque ptr (LLVM <= 14)
+
   --version      print version
   -h, --help     print this message
 )USAGE";
@@ -80,6 +89,12 @@ int main(int argc, char** argv) {
     else if (a == "--keep-asm") opt.keepAsm = true;
     else if (a == "-v" || a == "--verbose") opt.verbose = true;
     else if (a == "-Werror") opt.warningsAsErrors = true;
+    else if (a == "--force-spatial-specialize") opt.forceSpatialSpecialize = true;
+    else if (a == "--emit-llvm") opt.emitLLVM = true;
+    else if (a == "--llvm") opt.useLLVM = true;
+    else if (a == "--llvm-typed-pointers") opt.llvmTypedPointers = true;
+    else if (a == "--llvm-opt" && i + 1 < argc) opt.llvmOptLevel = argv[++i];
+    else if (a == "--llvm-cc" && i + 1 < argc) opt.llvmCC = argv[++i];
     else if (!a.empty() && a[0] == '-') {
       std::cerr << "smlc: unknown option '" << a << "'\n";
       return 2;
@@ -111,5 +126,6 @@ int main(int argc, char** argv) {
   }
   if (opt.verbose)
     std::cerr << "smlc: " << report.message << " -> " << report.elfPath << "\n";
-  return report.exitCode;
+  // F17: a failing compiled program must fail the compiler invocation too.
+  return opt.run ? report.programExitCode : report.exitCode;
 }

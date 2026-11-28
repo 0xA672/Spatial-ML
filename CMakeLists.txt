@@ -18,6 +18,7 @@ set(SMLC_SOURCES
     src/irgen.cpp
     src/opt.cpp
     src/back.cpp
+    src/llvmir.cpp
     src/driver.cpp
     src/main.cpp)
 
@@ -35,3 +36,44 @@ target_link_libraries(sml_runtime PUBLIC m)
 enable_testing()
 add_test(NAME smlc_suite COMMAND bash tests/run_tests.sh
          $<TARGET_FILE:smlc> ${CMAKE_CURRENT_SOURCE_DIR}/runtime)
+
+# ---------------------------------------------------------------------------
+# Optional LLVM toolchain. The compiler binary itself has NO LLVM dependency:
+# --emit-llvm always works and produces portable .ll text. When clang/llc are
+# installed we additionally expose a smoke target that lowers an example
+# through LLVM's own optimiser and code generator.
+# ---------------------------------------------------------------------------
+find_program(SMLC_LLVM_CC
+             NAMES clang clang-20 clang-19 clang-18 clang-17 clang-16 clang-15)
+find_program(SMLC_LLVM_AS NAMES llvm-as llvm-as-20 llvm-as-19 llvm-as-18)
+if(NOT SMLC_LLVM_AS)
+  set(SMLC_LLVM_AS "")
+endif()
+
+if(SMLC_LLVM_CC)
+  message(STATUS "LLVM toolchain found: ${SMLC_LLVM_CC}")
+  # Emit into the BUILD tree, never into the (possibly read-only) source tree.
+  add_custom_target(llvm-smoke
+      COMMAND $<TARGET_FILE:smlc> --emit-llvm -O2
+              --asm ${CMAKE_CURRENT_BINARY_DIR}/hello.ll
+              ${CMAKE_CURRENT_SOURCE_DIR}/examples/hello.sml
+      COMMAND ${SMLC_LLVM_CC} -O2 -no-pie -Wno-override-module
+              ${CMAKE_CURRENT_BINARY_DIR}/hello.ll
+              ${CMAKE_CURRENT_SOURCE_DIR}/runtime/sml_region.c
+              ${CMAKE_CURRENT_SOURCE_DIR}/runtime/sml_space.c
+              -I${CMAKE_CURRENT_SOURCE_DIR}/runtime -lm
+              -o ${CMAKE_CURRENT_BINARY_DIR}/hello_llvm
+      COMMAND ${CMAKE_CURRENT_BINARY_DIR}/hello_llvm
+      DEPENDS smlc
+      WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+      COMMENT "Round-trip examples/hello.sml through the LLVM backend")
+else()
+  message(STATUS "LLVM toolchain not found; --emit-llvm remains available")
+endif()
+
+# Registered unconditionally: the script uses llvm-as when present, falls
+# back to Python llvmlite, and skips gracefully when neither is installed.
+add_test(NAME llvm_ir_syntax
+         COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/llvm_ir_check.sh
+                 $<TARGET_FILE:smlc> "${SMLC_LLVM_AS}"
+                 ${CMAKE_CURRENT_SOURCE_DIR}/examples)

@@ -132,6 +132,10 @@ plus a `phi` node, never to bitwise operations on evaluated operands.
   elements. An all-integer aggregate literal is inferred as `Coord<N>` and may
   initialize `Tensor<f64,N>` (element-wise promotion). No narrowing conversion
   is implicit; use `f2i`.
+  At every coercion site Sema records the *expected* type on an aggregate
+  literal, and IR lowering respects that annotation, so promotion works in
+  call arguments, assignments and returns — not only in `let`/`var`
+  initializers. `tests/repro/agg_promote.sml` asserts all four contexts.
 - **Numeric binary operators** require both operands numeric; if either is
   `f64`, both are promoted and the result is `f64`. Comparisons return `bool`.
   `&&`/`||` require `bool`.
@@ -262,6 +266,21 @@ Range and radius queries prune whole MBR blocks before testing individual
 entities. Constant queries are decomposed at compile time into a sorted array
 of Morton (Z-order) keys.
 
+### Dimension and cell limits
+
+A declaration is accepted only when `1 ≤ ndim ≤ 8`, every `dims[d] ≤ 2^24`,
+and `∏ dims[d] ≤ 2^24` cells (128 MiB of dense directory). This single product
+limit is shared by Sema, IR descriptor emission, the specialisation pass and
+`runtime/sml_space.c`; stride and product arithmetic is checked for overflow.
+The Morton anchor used for entity ordering is a 64-bit interleaved key holding
+`floor(64/ndim)` bits per dimension (21 bits at 3-D, 16 at 4-D, 8 at 8-D).
+It is only an *ordering hint*: large coordinates are still legal and all
+runtime queries remain correct. Compile-time specialisation, however, must
+decline whenever a query coordinate exceeds that budget, otherwise the key
+would decode to a different cell. `--force-spatial-specialize` bypasses the
+profitability gate but never this soundness gate
+(`tests/repro/ndim4.sml` covers the 4-D case).
+
 Handles are opaque and never dereferenced by the program; `h.field` is compiled
 to `sml_entity_field(h, byte_offset)`. There is no user-visible pointer type,
 no pointer arithmetic, and no manual free. Entity records are reclaimed in bulk
@@ -272,15 +291,17 @@ with the runtime region at process exit.
 ## 8. Undefined / rejected behaviour
 
 The following are compile-time errors, not runtime failures: out-of-range
-coordinate extents (`N > 8`, `dims` outside `[1, 2^24]`), dimension mismatch,
-unknown entity/space/function, duplicate declarations, bad arity, type
-mismatch, assignment to an immutable binding, `break`/`continue` outside a
-loop, missing return, indexing a scalar, and field access on a non-handle.
+coordinate extents (`N > 8`, `dims` outside `[1, 2^24]`, or a cell product
+above `2^24`), dimension mismatch, unknown entity/space/function, duplicate
+declarations, bad arity, type mismatch, assignment to an immutable binding,
+`break`/`continue` outside a loop, missing return, indexing a scalar, and
+field access on a non-handle.
 
 The following are runtime-checked and return a neutral value rather than
 trapping: `alloc` with an overlapping or out-of-bounds footprint (returns
 handle `0`), `at` on a vacant cell (returns `0`), a negative radius
-(empty iterator), and `knn` with `k ≤ 0` (empty iterator).
+(empty iterator), `knn` with `k ≤ 0` (empty iterator), and `knn` with `k`
+larger than the entity count (clamped to the count).
 
 Integer division by zero is not guarded (x86 `idiv` behaviour applies).
 Signed overflow wraps as two's complement. Floating-point behaviour follows

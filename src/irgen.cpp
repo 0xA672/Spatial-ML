@@ -270,8 +270,20 @@ Value* IRGenerator::asI64(Value* v, const Type* ty) {
 }
 
 Value* IRGenerator::lowerCoerced(Expr* e, const Type* target) {
-  Value* v = lowerExpr(e);
   const Type* from = e->ty ? e->ty : nullptr;
+  // Second layer of defence behind Sema::requireType(Expr*): if an aggregate
+  // literal still carries its inferred Coord<N> type while the context wants
+  // Tensor<f64,N>, re-lower it with the target type so every element gets an
+  // I2F store instead of an integer bit pattern (F9).
+  if (e && from && target && e->kind == ExprKind::Aggregate &&
+      target->isAggregate() && !m_.types.equal(target, from)) {
+    const Type* saved = e->ty;
+    e->ty = target;
+    Value* v = lowerExpr(e);
+    e->ty = saved;
+    return v;
+  }
+  Value* v = lowerExpr(e);
   if (target && target->kind == TK::F64 && from && from->kind == TK::I64)
     return asF64(v, from);
   return v;

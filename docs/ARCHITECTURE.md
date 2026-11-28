@@ -16,12 +16,15 @@ Source anchors refer to files under `include/smlc/` and `src/`.
                 │ IRGenerator     src/irgen.cpp  :: IRGenerator         │
                 │ PassManager     src/opt.cpp    :: PassManager::run     │
                 │ Verifier        src/ir.cpp     :: verifyModule         │
-                │ Emitter         src/back.cpp   :: emitX86_64           │
+                │                  (once per pass, plus end of pipeline)│
+                │ Emitter A       src/back.cpp   :: emitX86_64           │
+                │ Emitter B       src/llvmir.cpp :: emitLLVMIR           │
                 └───────────────────────────┬──────────────────────────┘
-                                            │ GNU as syntax
-                             gcc -no-pie ───┼──▶ native ELF
-                                            │   + runtime/sml_region.c
-                                            └── + runtime/sml_space.c
+                       ┌─────────────────────┴────────────────────┐
+                       │ GNU as syntax        │ LLVM IR text (.ll)  │
+            gcc -no-pie┼──▶ native ELF        │ clang / LLVM ──▶ ELF│
+                       │   + sml_region.c     │  + sml_region.c     │
+                       └── + sml_space.c      └── + sml_space.c     ┘
 ```
 
 `CompileReport` (`src/driver.cpp`) is the single machine-readable result object.
@@ -172,11 +175,11 @@ on CFG edges trivially safe.
 | `mem2reg` | Cytron SSA construction | `runMem2Reg` |
 | `sccp` | Sparse conditional constant propagation with a three-level lattice (Top / Constant / Bottom), executable-edge tracking, and optimistic phi evaluation | `SCCPEngine` |
 | `instcombine` | Algebraic identities plus constant folding shared with SCCP (`foldLattice`) | `passInstCombine` |
-| `licm` | Hoist loop-invariant pure instructions to a unique preheader | `passLICM` |
-| `strength-reduction` | `x * 2^k -> x << k`, `x / 2^k -> x * recip`, GEP folding | `passStrengthReduction` |
+| `licm` | Hoist loop-invariant **non-trapping** instructions to a single-successor preheader, with header-dominated body collection | `passLICM` |
+| `strength-reduction` | `x * 2^k -> x << k`, exact-power-of-two `x / 2^k -> x * recip`, GEP folding | `passStrengthReduction` |
 | `gvn` | Dominator-scoped value numbering with commutative-key normalization | `passGVN` |
 | `inliner` | Cost-model gated inlining of straight-line leaf functions | `passInliner` |
-| `spatial-specialization` | Compile-time Morton decomposition of constant queries | `passSpatialSpecialization` |
+| `spatial-specialization` | Profitability-gated, dominance-checked compile-time Morton decomposition | `passSpatialSpecialization` |
 | `simplify-cfg` | Constant branch folding, trivial-phi removal, unreachable pruning, block merging | `passSimplifyCFG` |
 | `dce` | Mark-sweep from side-effect roots | `passDCE` |
 
@@ -189,11 +192,23 @@ on CFG edges trivially safe.
 | `-O2` | 2 fixpoint rounds of sccp -> instcombine -> licm -> strength-reduction -> gvn -> inliner -> spatial-specialization -> simplify-cfg -> dce |
 | `-O3` | 3 rounds, inline threshold 120 instead of 40 |
 
-`normalize()` (CFG + use lists + linearization) runs after every pass.
-`normalizePhis()` re-derives phi predecessor lists from the surviving CFG,
-preserving known incoming values — essential after any edge rewrite.
-`OptimizationReport::summary()` emits the `--stats` instruction count, per-pass
-change counters, and per-pass timings.
+`normalize()` (CFG + use lists + linearization) runs after every pass inside
+`PassManager::apply()`. That same wrapper calls `verifyModule` after each pass
+when `--verify` is enabled and records the post-pass IR size in `PassResult`,
+so a malformed IR is attributed to the pass that produced it rather than
+discovered at the end. `normalizePhis()` re-derives phi predecessor lists from
+the surviving CFG, preserving known incoming values — essential after any edge
+rewrite. `OptimizationReport::summary()` emits the `--stats` instruction count,
+per-pass change counters, per-pass IR sizes, and per-pass timings.
+
+Passes that erase instructions collect the dead list first and erase after the
+loop: `Function::eraseInst` mutates `bb->insts`, so in-loop erasure was
+undefined behaviour (observable under `_GLIBCXX_DEBUG`). LICM additionally
+restricts its loop body to header-dominated blocks and refuses to hoist
+`Div`/`Rem`/`FDiv`/`I2F`/`F2I`, which can trap or change rounding on a
+zero-trip loop. SCCP seeds every instruction's lattice cell with `Top` so a
+loop-carried use is not pessimistically collapsed before its definition is
+visited.
 
 ### Spatial specialization
 
@@ -202,13 +217,26 @@ coordinate slot(s), and radius are compile-time constants:
 
 1. Recover constant coordinates by walking `Slot -> GEP(constant index) ->
    Store(constant)` chains, following `Copy` edges for let-bound aggregates.
+   A slot with more than one `Copy`, or an element with multiple conflicting
+   stores, is rejected; every recovered definition must dominate the query
+   call. This prevents a `var` reassignment from baking a stale coordinate.
 2. Clamp the query box to the space dimensions, compute the ball/box extent,
    and reject regions larger than 65 536 cells.
-3. Enumerate the region, filter points outside the ball, interleave bits into
-   Morton (Z-order) keys (`sml_morton_encode`), sort, and deduplicate.
-4. Emit a private global key table and rewrite the call in place to
-   `sml_query_codes(desc, table, count)`. Rewriting in place preserves the SSA
-   value identity and all uses.
+3. Reject coordinates that do not fit `floor(64/ndim)` Morton bits. Emitting a
+   truncated key for a 4-D/8-D query would silently look up the wrong cell.
+4. Apply a profitability gate: `estimateLoopTrips` recognises the canonical
+   counted-loop shape and declines one-shot queries (threshold 1 024 dynamic
+   queries). `--force-spatial-specialize` bypasses only this gate, which is how
+   the regression suite keeps the fast path covered on small examples.
+5. Derive the `sml_qcodes_N` id from the globals already in the module and
+   clear the table before filling. `Module::global` returns the existing
+   `Global*` for a duplicate symbol, and the pass runs 2–3 times per pipeline,
+   so a counter that resets each round used to append a second table onto the
+   first one.
+6. Enumerate the region, filter points outside the ball, interleave bits into
+   Morton keys, sort, deduplicate, emit a private global table, and rewrite the
+   call in place to `sml_query_codes(desc, table, count)`. Rewriting in place
+   preserves the SSA value identity and all uses.
 
 The runtime then reads the dense directory directly with zero runtime geometry.
 This is the concrete realization of "spatial queries as language primitives".
@@ -222,7 +250,25 @@ brief: `allocateRegisters` builds conservative live intervals, runs linear scan
 independently for GPR and SSE pools, pins phi-related values to home slots, and
 assigns frame offsets to every `Slot`. `emitX86_64` emits `.rodata` (FP
 constants), `.data` (descriptors, strings, Morton tables), and `.text`, with a
-per-function prologue/epilogue and parallel-copy emission on every edge.
+per-function prologue/epilogue and parallel-copy emission on every edge. Call
+arity and stack-argument counts are recomputed from the IR here, because the
+inliner clones `Op::Call` without updating `Function::maxCallArgs`.
+
+### 7.1 Optional LLVM IR emitter (`src/llvmir.cpp`)
+
+`emitLLVMIR` consumes the same optimised `Module` and produces a textual `.ll`
+translation unit. There is no SDK linkage: producing the text requires only a
+C++17 compiler, while lowering it is delegated to an external tool. This was a
+deliberate portability decision — the build environment may have no LLVM at
+all, but a user's environment can still run `clang`/`llc`/`opt` on the output.
+
+Key lowering decisions: opaque `ptr` by default (with `--llvm-typed-pointers`
+for LLVM ≤ 14); all `Op::Slot` values hoisted to entry-block `alloca`s; `Copy`
+expanded into word-wise load/store pairs rather than an `llvm.memcpy` intrinsic
+whose mangling varies by LLVM version; external callees declared from their
+first typed call site; `sret` returns copying through argument 0. See
+`docs/CODEGEN_AND_ABI.md` §8.1 for flags and the documented `fptosi` semantic
+difference.
 
 ---
 
@@ -234,9 +280,22 @@ per-function prologue/epilogue and parallel-copy emission on every edge.
    O(1) point lookup. This is the "memory is a coordinate system" core.
 2. **Morton-sorted entity order grouped into 8-entity MBR blocks**: range and
    radius queries prune whole blocks before touching entities. Rebuilt lazily
-   on the first query after any allocation (`dirty` flag / bulk load).
+   on the first query after any allocation (`dirty` flag / bulk load). The kd
+   tree owns a **separate** `kd_order` permutation: sorting `s->order` in place
+   used to invalidate `blocks[].first/count` and their MBRs after any `knn`,
+   producing false negatives in later range/radius queries.
 3. **kd-tree over entity MBRs**: branch-and-bound kNN using `box_min_dist2` as
-   the lower bound.
+   the lower bound. The k-best set is a bounded max-heap of size
+   `min(k, entity_count)` (`O(n log k)` instead of `O(n*k)`), `k` is clamped,
+   and the pruning bound stays `INFINITY` until `k` candidates are found. The
+   sort comparator is pure (axis baked into a `KDSortItem` key) so the build is
+   re-entrant and uses no file-scope mutable state.
+
+`resolve()` validates the dimension product, strides and every allocation
+against overflow/`NULL` before touching the dense directory; a descriptor that
+would exceed `2^24` cells is rejected rather than silently wrapping to an
+out-of-bounds index. `tests/abi/spatial_oracle.c` cross-checks the composability
+of these three structures.
 
 Entity records live in a `SMLRegion` bump allocator. Handles are indices into a
 global handle table; field access is `record + byte_offset`. Iterators are
@@ -255,8 +314,10 @@ of a compiler-emitted Morton table).
   backend at the cost of one analysis pass.
 - **Wholesale use-def rebuild.** Passes mutate the IR freely; correctness comes
   from `rebuildUses()` rather than from error-prone incremental bookkeeping.
-- **Verifier in the default pipeline.** `--verify` is on by default. A broken
-  pass fails loudly instead of producing a wrong executable.
+- **Verifier in the default pipeline, after every pass.** `--verify` is on by
+  default and `PassManager::apply` calls `verifyModule` after each
+  transformation. A broken pass fails loudly *and is named*, instead of
+  producing a wrong executable or an end-of-pipeline mystery.
 - **Memory-resident aggregates.** No SROA, no aggregate promotion. This is a
   deliberate simplification that keeps the register allocator's value classes
   simple and makes the ABI uniform.

@@ -40,11 +40,24 @@ struct CompilerOptions {
   bool keepAsm = false;
   bool verbose = false;
   bool warningsAsErrors = false;
+  /// Bypass the profitability gate of spatial specialization (tests / demos).
+  bool forceSpatialSpecialize = false;
+  /// Emit LLVM IR text instead of (or in addition to) GNU as assembly.
+  bool emitLLVM = false;
+  /// Compile through the LLVM toolchain when available (clang / llc + gcc).
+  bool useLLVM = false;
+  /// Extra LLVM optimisation level handed to clang/opt, e.g. "-O3".
+  std::string llvmOptLevel = "-O2";
+  /// Emit typed `i8*` pointers for LLVM <= 14 instead of opaque `ptr`.
+  bool llvmTypedPointers = false;
+  /// Compiler used to lower the .ll file (default: clang from PATH).
+  std::string llvmCC = "clang";
 };
 
 struct CompileReport {
   bool ok = false;
-  int exitCode = 1;
+  int exitCode = 1;             // compilation status (0 on success)
+  int programExitCode = 0;      // F17: status of the compiled program under --run
   std::string message;
   std::string asmPath;
   std::string elfPath;

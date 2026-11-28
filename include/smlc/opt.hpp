@@ -27,6 +27,7 @@ enum class OptLevel : uint8_t { O0, O1, O2, O3, Os };
 struct PassResult {
   std::string name;
   uint32_t changes = 0;
+  uint32_t instructionsAfter = 0;  // O11: per-pass IR-size delta
 };
 
 /// Natural loop information derived from dominators and back edges.
@@ -54,7 +55,7 @@ uint32_t passDCE(Module& m);
 uint32_t passLICM(Module& m);
 uint32_t passStrengthReduction(Module& m);
 uint32_t passInliner(Module& m, uint32_t threshold);
-uint32_t passSpatialSpecialization(Module& m);
+uint32_t passSpatialSpecialization(Module& m, bool force = false);
 
 struct OptimizationReport {
   OptLevel level = OptLevel::O0;
@@ -63,13 +64,19 @@ struct OptimizationReport {
   uint32_t blocksBefore = 0;
   uint32_t blocksAfter = 0;
   std::vector<PassResult> passes;
+  /// Non-empty when verify-after-every-pass found a broken IR. The driver
+  /// treats this as a hard compilation failure (O11).
+  std::vector<std::string> verifierErrors;
   std::string summary() const;
 };
 
 class PassManager {
  public:
-  PassManager(Module& m, OptLevel level, CompileStats* stats = nullptr)
-      : m_(m), level_(level), stats_(stats) {}
+  PassManager(Module& m, OptLevel level, CompileStats* stats = nullptr,
+              bool forceSpecialization = false, bool verifyEachPass = false)
+      : m_(m), level_(level), stats_(stats),
+        forceSpecialization_(forceSpecialization),
+        verifyEachPass_(verifyEachPass) {}
 
   OptimizationReport run();
 
@@ -77,6 +84,11 @@ class PassManager {
   Module& m_;
   OptLevel level_;
   CompileStats* stats_;
+  /// Bypass the profitability gate on spatial specialization (used by tests
+  /// and by `--force-spatial-specialize`).
+  bool forceSpecialization_;
+  /// Run the SSA verifier after every pass, not just once at the end (O11).
+  bool verifyEachPass_;
 };
 
 /// Count instructions and blocks across the module (used for the report and

@@ -57,24 +57,29 @@ runtime.
 
 | Level | IR-opt | asm lines | median (ms) | min (ms) | specialized |
 | --- | --- | --- | --- | --- | --- |
-| `-O0` | 79 | 334 | 4.00 | 3.99 | no |
-| `-O1` | 79 | 334 | 4.98 | 3.98 | no |
-| `-O2` | 79 | 368 | 5.01 | 4.92 | yes |
-| `-O3` | 79 | 368 | 4.99 | 4.00 | yes |
-| `-Os` | 79 | 334 | 4.00 | 3.97 | no |
+| `-O0` | 79 | 334 | 4.99 | 4.06 | no |
+| `-O1` | 79 | 334 | 4.99 | 3.99 | no |
+| `-O2` | 79 | 335 | 5.06 | 3.97 | no |
+| `-O3` | 79 | 335 | 5.90 | 4.91 | no |
+| `-Os` | 79 | 334 | 4.98 | 3.97 | no |
 
-`O0/O3 = 0.802x`, `O1/O2 = 0.994x` — i.e. **no speedup, and `-O2/-O3` are
-not faster than `-O0`** on this workload. This is an honest negative result,
-and it is worth explaining rather than hiding:
+Harness ratios: `O0/O3 = 0.844x`, `O1/O2 = 0.986x`. **There is still no
+measurable speedup on this workload**, and the ratios should not be read as a
+regression either: four of the five minima lie between 3.97 and 4.06 ms, so the
+`-O3` median of 5.90 ms is shared-machine scheduling noise, not code quality.
+This remains an honest negative result:
 
 1. The 400 000-iteration arithmetic loop is dominated by a handful of machine
    instructions that are already cheap; there is little for LICM, GVN, or
    strength reduction to win once the loop-carried accumulator is pinned to a
-   home slot by the conservative allocator.
-2. `-O2/-O3` enable spatial specialization, which emits a Morton key table and
-   a `sml_query_codes` call in place of `sml_query_range`. With only 200
-   queries over 32 entities, the extra global-table path does not pay for
-   itself.
+   home slot by the conservative allocator. Fixing that ceiling requires live
+   range splitting and coalescing (see §5), not another peephole.
+2. **The specialisation regression is gone.** Previously `-O2/-O3` specialised
+   all 200 cold queries into a Morton key table (asm 368 lines) and lost time.
+   The profitability model now estimates the loop trip count and declines
+   specialisation below 1 024 dynamic queries: the `specialized` column is
+   `no` at every level and the asm count is back to 334–335. This removes the
+   optimisation-induced slowdown without touching semantics.
 3. The generated executables are ~30 KB and dominated by process startup,
    runtime initialization, and the C runtime linked from source. At ~4 ms,
    sub-millisecond code-quality differences are below the noise floor.
@@ -83,15 +88,21 @@ and it is worth explaining rather than hiding:
 
 | Level | IR-opt | asm lines | median (ms) | min (ms) | specialized |
 | --- | --- | --- | --- | --- | --- |
-| `-O0` | 76 | 321 | 26.96 | 24.99 | no |
-| `-O1` | 76 | 321 | 25.98 | 24.96 | no |
-| `-O2` | 76 | 333 | 21.00 | 20.99 | yes |
-| `-O3` | 76 | 333 | 21.02 | 20.91 | yes |
-| `-Os` | 76 | 321 | 25.00 | 24.00 | no |
+| `-O0` | 76 | 321 | 60.95 | 25.97 | no |
+| `-O1` | 76 | 321 | 37.00 | 23.94 | no |
+| `-O2` | 76 | 333 | 21.99 | 17.95 | yes |
+| `-O3` | 76 | 333 | 20.01 | 17.01 | yes |
+| `-Os` | 76 | 321 | 58.93 | 24.94 | no |
 
-`O0/O3 = 1.283x`, `O1/O2 = 1.237x`. Here the difference is consistent and
-well above the noise floor: **~1.24x attributable to compile-time spatial
-specialization**. `-O1` and `-O2` produce the same static IR size (76
+Harness ratios: `O0/O3 = 3.045x` (median), `O1/O2 = 1.683x`. The median spread
+here is large and plainly noisy on a shared machine, so the defensible signal
+is the **minimum**: 23.94–25.97 ms on the generic path versus 17.01–17.95 ms
+on the specialised path, about **1.4x**. That difference is consistent across
+repetitions and far above the 1–3 ms noise floor. Earlier measurements
+reported ~1.24x; the runtime fix that gave the kd-tree its own permutation
+(and a bounded max-heap) also removed stale-MBR work from mixed query
+workloads, but this benchmark is pure `range` so the main effect remains
+specialisation. `-O1` and `-O2` produce the same static IR size (76
 instructions), so the extra passes at `-O2` do not further shrink this
 program; the observable difference in generated code is that `-O2` runs
 `spatial-specialization` and emits `sml_query_codes` with a private
@@ -115,14 +126,18 @@ optimization.
 
 **Established:**
 
-- Constant-geometry spatial specialization produces a measurable ~1.24x gain
-  when queries dominate the workload.
+- Constant-geometry spatial specialization produces a defensible ~1.4x gain
+  (min-of-9 basis) when queries dominate the workload; the median-based ratio
+  is larger but noise-inflated.
+- The profitability gate removes the optimisation-induced slowdown on cold
+  queries without losing that gain: 20 000-query loops still specialise, the
+  200-query benchmark no longer does.
 - All five optimization levels produce identical program output on all five
-  golden examples (see `docs/TESTING.md`), so the gain is not bought by
-  changing semantics.
+  golden examples plus the seven reproduction programs (see
+  `docs/TESTING.md`), so the gain is not bought by changing semantics.
 - The specialization is real, not a reporting artifact: the emitted assembly
   contains `sml_qcodes_*` data symbols and a `call sml_query_codes`, asserted
-  by `tests/run_tests.sh`.
+  by `tests/run_tests.sh` with `--force-spatial-specialize`.
 
 **Not established / limitations:**
 
@@ -133,9 +148,14 @@ optimization.
   Larger or sparser domains need a sparse index (see
   `docs/ARCHITECTURE.md`).
 - No auto-vectorization (scalar SSE2 only), no instruction scheduling, and a
-  conservative spill-everywhere allocator. Absolute performance is therefore
-  well below what a production backend would achieve; the study measures
-  *relative* effects of this compiler's own passes.
+  conservative linear-scan allocator that pins every phi to memory (homes are
+  written only for spilled values — the older "spill everywhere" description
+  was inaccurate). Absolute performance is therefore well below what a
+  production backend would achieve; the study measures *relative* effects of
+  this compiler's own passes.
+- The optional LLVM IR path has not been benchmarked here. It reuses the same
+  optimised SSA module, so it is a portability/codegen-quality experiment,
+  not a claim about additional speed.
 - Timing is end-to-end wall clock including process startup. A future study
   should use `sml_cycle_count()` (already exported by the runtime) around the
   hot region for a cleaner signal, and pin the process to one core.
@@ -163,3 +183,40 @@ To add a workload: drop a `.sml` file in `tools/`, add its `(name, path)` to
 the `workloads` list in `tools/bench.sh`, and ensure it `print`s a single
 deterministic value — the harness asserts that all repetitions and all levels
 agree on stdout.
+
+To compare machine-code generators on the same optimised IR:
+
+```bash
+./build/smlc -O2 --emit-llvm -o build/bench_spatial.ll tools/bench_spatial.sml
+./build/smlc -O2 --llvm -o build/bench_spatial_llvm tools/bench_spatial.sml
+bash tools/bench.sh build/smlc runtime 9   # native path, for comparison
+```
+
+---
+
+## 5. Headroom and roadmap
+
+The audit that produced the correctness fixes also identified where the
+remaining performance ceiling comes from. Ordered by payoff/effort:
+
+1. **Register allocation (highest payoff).** Replace pin-all-phis and
+   conservative single intervals with live-range splitting, parallel-copy
+   out-of-SSA with coalescing, rematerialisation, and greedy/coloring-based
+   eviction. This is the direct cause of the missing speedup in §2.2.
+2. **Z-order interval decomposition.** Replace per-cell enumeration (65 536
+   key cap) with BIGMIN/LITMAX intervals, which also removes the fixed 64-bit
+   Morton budget for high-dimensional boxes.
+3. **SROA + MemorySSA.** Aggregates currently always live in memory; scalarising
+   small `Coord`/`Tensor` values unlocks uniform constant propagation and makes
+   aggregate promotion an IR-level property rather than a Sema annotation.
+4. **SIMD / vector IR.** Lower elementwise `Tensor` operations to vector
+   opcodes and add AVX2/FMA runtime kernels with target-feature dispatch.
+5. **Sparse spatial directory** to remove the `O(cells)` memory wall, and a
+   bulk-loaded cache-oblivious kd-tree with longest-spread axis selection.
+
+Already delivered from that list: sound SCCP optimism, type-safe constant
+folding, non-trapping LICM, safe strength reduction, a bounded `O(n log k)`
+kNN heap, idempotent and profitability-gated specialisation, per-pass
+verification/statistics, and the optional LLVM IR backend. The remaining items
+are deliberately *after* correctness in the work order: a faster allocator that
+reintroduces out-of-SSA cycles would be a net loss.

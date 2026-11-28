@@ -7,7 +7,7 @@ RUNTIME_DIR := $(CURDIR)/runtime
 CPPFLAGS := -Iinclude -DSML_RUNTIME_DIR=\"$(RUNTIME_DIR)\"
 
 SOURCES := src/support.cpp src/front.cpp src/ir.cpp src/irgen.cpp \
-           src/opt.cpp src/back.cpp src/driver.cpp src/main.cpp
+           src/opt.cpp src/back.cpp src/llvmir.cpp src/driver.cpp src/main.cpp
 HEADERS := $(wildcard include/smlc/*.hpp)
 TARGET  := build/smlc
 

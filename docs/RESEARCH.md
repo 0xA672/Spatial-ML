@@ -113,7 +113,7 @@ is reported in `--stats` so the trade-off is measurable. See
 
 | Reference | Idea used | Anchor |
 | --- | --- | --- |
-| Necula, G. C. et al., proof-carrying / translation-validation tradition; LLVM `opt -verify` practice | An in-pipeline SSA verifier that fails the build rather than emitting a wrong executable | `verifyModule` (enabled by default) |
+| Necula, G. C. et al., proof-carrying / translation-validation tradition; LLVM `opt -verify` practice | An in-pipeline SSA verifier that fails the build rather than emitting a wrong executable | `verifyModule`, called after every pass and at end of pipeline (enabled by default) |
 | Appel, *Modern Compiler Implementation*; Cooper & Torczon, *Engineering a Compiler* | Golden output tests across optimization levels as the semantic-preservation oracle | `tests/run_tests.sh`, `tests/golden/` |
 | McConnell, S., *Code Complete*, 2nd ed., 2004 (negative-test practice) | Negative compile tests asserting exact diagnostic substrings, not just a nonzero exit | `tests/cases/*.sml` |
 
@@ -128,7 +128,7 @@ documented in `docs/TESTING.md`.
 
 | System / technique | Relation |
 | --- | --- |
-| LLVM (Lattner & Adve, *CGO*, 2004) | Same SSA/pass/verifier philosophy, but `smlc` owns its IR, passes, and backend; LLVM is not a dependency |
+| LLVM (Lattner & Adve, *CGO*, 2004) | Same SSA/pass/verifier philosophy. `smlc` owns its IR, passes and native backend; an **optional** textual LLVM IR emitter (`src/llvmir.cpp`) reuses the same optimised module. LLVM is not an SDK/link dependency of the compiler binary — only an optional lowering tool on the target machine |
 | MLIR / polyhedral compilers: Feautrier, "Some efficient solutions to the affine scheduling problem", *IJPP*, 1992; Bondhugula et al., PLuTo, *PLDI*, 2008 | Inform the *idea* of compile-time spatial reasoning; **not implemented** as a general affine scheduler |
 | Halide (Ragan-Kelley et al., *PLDI*, 2013) | Similar separation of algorithm from schedule for dense domains; no schedule language here |
 | Equality saturation / e-graphs (Tate et al., *POPL*, 2009) | **Not implemented**; fixed pass schedule instead |
@@ -147,10 +147,14 @@ the README about "spatial query specialization" refers precisely to this pass.
 Every claim in this document has a code anchor or a command that reproduces it:
 
 ```bash
-make test                          # 50 checks: golden, diagnostics, verifier, specialization
+make test                          # 95 checks: golden, diagnostics, verifier,
+                                   # ABI probes, spatial oracle, LLVM round-trip
 bash tools/bench.sh                # performance, including the specialization delta
-./build/smlc -O3 --emit-ir-opt --keep-asm --asm /tmp/a.s examples/attention.sml
+./build/smlc -O3 --force-spatial-specialize --emit-ir-opt \
+    --keep-asm --asm /tmp/a.s examples/attention.sml
 grep -n 'sml_query_codes\|sml_qcodes_' /tmp/a.s
+./build/smlc --emit-llvm -O2 -o /tmp/hello.ll examples/hello.sml
+bash tests/llvm_ir_check.sh build/smlc "$(command -v llvm-as || true)" examples
 ```
 
 Bibliographic entries are standard, widely available publications. No results

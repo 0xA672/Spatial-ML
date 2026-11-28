@@ -32,6 +32,27 @@
 namespace smlc {
 
 //===----------------------------------------------------------------------===//
+// Space limits (shared by Sema, specialization and the C runtime)
+//===----------------------------------------------------------------------===//
+
+/// A 64-bit interleaved Morton key holds floor(64/ndim) bits per dimension.
+/// This is the only physically meaningful coordinate ceiling; Sema, IRGen,
+/// the specialization pass and runtime/sml_space.c all derive from it.
+inline uint32_t mortonBits(uint32_t ndim) { return 64u / (ndim ? ndim : 1u); }
+
+inline int64_t maxSpaceDim(uint32_t ndim) {
+  const uint32_t bits = mortonBits(ndim);
+  const int64_t byMorton =
+      bits >= 62 ? (int64_t(1) << 24) : ((int64_t(1) << bits) - 1);
+  const int64_t byDecl = int64_t(1) << 24;
+  return byMorton < byDecl ? byMorton : byDecl;
+}
+
+/// Dense directory cap: 2^24 cells * 8 bytes = 128 MiB. Must match
+/// SML_MAX_CELLS in runtime/sml_space.c.
+inline constexpr uint64_t kMaxSpaceCells = uint64_t(1) << 24;
+
+//===----------------------------------------------------------------------===//
 // Source locations
 //===----------------------------------------------------------------------===//
 

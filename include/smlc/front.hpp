@@ -291,6 +291,10 @@ class Sema {
   bool assignable(const Type* dst, const Type* src) const;
   void requireType(const Type* actual, const Type* expected, SourceLoc loc,
                    const std::string& context);
+  /// Coercion-aware overload: also writes the expected type back onto an
+  /// aggregate literal so lowering selects the right element stores.
+  void requireType(Expr* e, const Type* expected, SourceLoc loc,
+                   const std::string& context);
   std::string signature(const std::vector<const Type*>& ts) const;
 
   AstModule& ast_;

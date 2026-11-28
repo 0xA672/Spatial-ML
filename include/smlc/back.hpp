@@ -40,6 +40,11 @@ struct RegAllocResult {
   uint32_t spills = 0;
   uint32_t argTempBase = 0;
   uint32_t maxCallArgs = 0;
+  /// Number of 8-byte stack slots reserved at the bottom of the frame for
+  /// arguments that do not fit in the SysV register files. Keeping this area
+  /// disjoint from the staged-argument temporaries prevents a stack-argument
+  /// write from clobbering a temp that has not been read yet.
+  uint32_t maxStackArgs = 0;
 };
 
 RegClass regClassOf(const Type* ty);

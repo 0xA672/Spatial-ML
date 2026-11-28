@@ -1,37 +1,53 @@
 # smlc — The Spatial-ML Compiler
 
-A production-style, self-contained compiler for **Spatial-ML**, a statically
+A research-grade, self-contained compiler for **Spatial-ML**, a statically
 typed systems language in which memory is an integer coordinate lattice.
 Entity allocation, spatial queries, and ML-style numeric kernels are language
-primitives. The compiler emits native **x86-64 (System V AMD64)** machine code
-via GNU `as`/`ld` and links against a small C runtime. No LLVM, no external
-code generator, no third-party libraries.
+primitives. There are two code-generation paths:
+
+* **Native (default).** Emits **x86-64 (System V AMD64)** assembly via GNU
+  `as`/`ld` and links against a small C runtime. No external code generator,
+  no third-party libraries.
+* **LLVM IR (optional).** Emits a portable textual `.ll` translation unit
+  from the *same* optimised SSA module. Producing that text needs no LLVM
+  installation; lowering it does, and can be delegated to `clang` (or to
+  LLVM's in-process API via `tools/llvm_cc.py`).
 
 ```
 source.sml ──▶ lexer ──▶ Pratt parser ──▶ semantic analysis ──▶ AST
            ──▶ SSA IR generation ──▶ mem2reg ──▶ optimization pipeline
-           ──▶ IR verifier ──▶ linear-scan register allocation
-           ──▶ x86-64 assembly ──▶ gcc/as/ld ──▶ native ELF + C runtime
+           ──▶ IR verifier (after every pass) ──┬──▶ linear-scan RA ──▶ x86-64 asm ──▶ gcc/as/ld
+                                               └──▶ LLVM IR text ──▶ clang / LLVM ──▶ native ELF
 ```
 
 ## Quick start
 
 Requirements: `g++` with C++17, `gcc` with C11, GNU `as`/`ld`, GNU `make`,
-`libm`, an x86-64 Linux host. (CMake ≥ 3.16 is optional.)
+`libm`, an x86-64 Linux host. (CMake ≥ 3.16 is optional.) The optional LLVM
+path additionally needs `clang` on the target machine — **not** on the machine
+that only emits `.ll`.
 
 ```bash
 make                        # builds build/smlc
-make test                   # runs the full regression suite
+make test                   # runs the full regression suite (95 cases)
 ./build/smlc --help
 
 ./build/smlc -O3 --stats --run examples/attention.sml
 ./build/smlc -O2 --emit-ir-opt --emit-asm examples/range_query.sml
 ./build/smlc -O0 --emit-tokens --emit-ast examples/hello.sml
 bash tools/bench.sh         # reproducible performance harness
+
+# LLVM backend
+./build/smlc --emit-llvm -O2 -o hello.ll examples/hello.sml   # text only
+./build/smlc --llvm -O2 -o hello examples/hello.sml            # via clang
+./build/smlc --llvm --llvm-cc "python3 tools/llvm_cc.py" \
+    -o hello examples/hello.sml                                # via llvmlite
 ```
 
 The compiler defaults to `-O2`. Use `--asm <file>` and `--keep-asm` to inspect
-the generated assembly; `-o <file>` controls the executable path.
+the generated assembly; `-o <file>` controls the executable (or the `.ll` file
+in IR-only mode). Under `--run`, `smlc` returns the compiled program's exit
+status, so it can be used directly in CI.
 
 ## A program
 
@@ -80,27 +96,38 @@ arithmetic in the source language.
 | IR | Typed three-address SSA, explicit CFG, use-def lists, IR verifier, textual IR printer |
 | Analyses | Lengauer–Tarjan dominators with Euler-interval dominance queries, dominance frontiers, natural-loop recognition |
 | SSA construction | Cytron-style mem2reg with iterated dominance frontiers and trivial-phi elimination |
-| Optimizations | SCCP, instruction combining, GVN, DCE, LICM, strength reduction, cost-model inlining, CFG simplification, **compile-time spatial query specialization** |
-| Back end | Linear-scan register allocation, caller-saved save/restore, parallel-copy out-of-SSA translation, System V AMD64 calling convention, hidden sret, integer/SSE register classes, prologue/epilogue, 16-byte stack alignment |
-| Runtime | Region allocator, dense coordinate directory, Morton Z-order keys, MBR block pruning, kd-tree kNN, lazy index rebuild, query iterators |
-| Tooling | Five optimization levels, AST/IR/assembly dumps, statistics, verifier, 50-case regression suite, performance harness, Makefile + CMake |
+| Optimizations | SCCP, instruction combining, GVN, DCE, safe LICM, strength reduction, cost-model inlining, CFG simplification, **profitability-gated compile-time spatial query specialization** |
+| Back end | Linear-scan register allocation, caller-saved save/restore, parallel-copy out-of-SSA translation, full SysV AMD64 stack-argument handling, hidden sret, integer/SSE register classes, 16-byte stack alignment |
+| LLVM backend | Textual LLVM IR emitter (opaque `ptr` / typed `i8*`), optional clang or llvmlite lowering, verifier-checked IR for every example |
+| Runtime | Region allocator, dense coordinate directory, Morton Z-order keys, MBR block pruning, re-entrant kd-tree kNN with a bounded max-heap, lazy index rebuild, query iterators |
+| Tooling | Five optimization levels, AST/IR/assembly/LLVM dumps, per-pass statistics, verifier after every pass, 95-case regression suite, ABI probes, spatial oracle, performance harness, Makefile + CMake |
 
 ## Verification status
 
-`make test` currently reports **50 passed, 0 failed** on this machine
+`make test` currently reports **95 passed, 0 failed** on this machine
 (g++ 11.4.0, gcc 11.4.0, x86-64 Linux). The suite checks:
 
 - golden program output at all five optimization levels (semantic preservation),
 - six negative compile tests with exact diagnostic substrings,
-- SSA verifier acceptance for every example at `-O3`,
-- that constant spatial queries really lower to `sml_query_codes`,
+- SSA verifier acceptance for every example at `-O3`, and per-pass verification,
+- that constant spatial queries lower to `sml_query_codes` when forced, and
+  that the profitability gate declines cold queries,
 - that `-O3` measurably shrinks IR (e.g. `optimize.sml` 63 → 27 instructions),
-- all diagnostic/dump driver flags.
+- **ABI conformance**: an assembly-level probe loads sentinels into
+  `rbx/r12–r15` across a generated call; 12 integer and 9 f64 parameters are
+  passed intact at every level; `sret` returns `rax`,
+- **runtime correctness**: a C oracle cross-checks `range`/`radius` against the
+  dense directory before *and after* `knn`, plus `k` clamping,
+- **front end / CLI**: aggregate promotion in call args, assignments and
+  returns; 4-D Morton budgets; `--run` exit-code propagation; visible warnings
+  and working `-Werror`; dotted directory names,
+- **LLVM**: IR emission, verifier acceptance, and a codegen round-trip that
+  matches the native golden output where an LLVM installation is available.
 
 See `docs/TESTING.md` and `docs/PERFORMANCE.md` for methodology and measured
 numbers. Reproduce with `bash tools/bench.sh`.
 
-## Documentation (all English)
+## Documentation
 
 | Document | Contents |
 | --- | --- |
@@ -116,12 +143,13 @@ All source comments are English by project convention.
 ## Repository layout
 
 ```
-include/smlc/     public headers (support, front, ir, opt, back, driver)
-src/              compiler implementation (8 translation units)
+include/smlc/     public headers (support, front, ir, opt, back, llvmir, driver)
+src/              compiler implementation (9 translation units)
 runtime/          C runtime + public ABI header
 examples/         five language examples with golden outputs
-tools/            reproducible benchmark harness and workloads
-tests/            run_tests.sh, golden/*.expected, cases/*.sml
+tools/            benchmark harness/workloads, llvm_cc.py clang shim
+tests/            run_tests.sh, llvm_ir_check.sh, golden/, cases/,
+                  repro/ (bug reproductions), abi/ (C/assembly probes)
 docs/             English design and reference documentation
 Makefile          primary build (CMakeLists.txt is an equivalent alternative)
 ```
@@ -147,6 +175,13 @@ language, not a general-purpose production toolchain. Known boundaries:
 - Optimization is heuristic (fixed pass schedule, no profile-guided or
   polyhedral code generation). The polyhedral literature informs the spatial
   specialization pass but is not implemented as a general ILP scheduler.
+- The LLVM path uses `fptosi`, which is poison for NaN/out-of-range `f2i`
+  values, while the native `cvttsd2si` returns `INT64_MIN`. Constant folding
+  now refuses such values; runtime `f2i` on non-finite input remains a
+  documented backend difference.
+- A 64-bit Morton key can only specialise queries whose coordinates fit
+  `floor(64/ndim)` bits. Higher-dimensional spaces still work through the
+  generic runtime query path; they simply do not get a compile-time table.
 
 These are documented rather than hidden: the verifier, the golden suite, and
 the benchmark harness exist precisely so that every claim is checkable.

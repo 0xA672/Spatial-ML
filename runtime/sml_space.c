@@ -27,7 +27,23 @@
 #define SML_MBR_BLOCK 8
 #define SML_KD_LEAF 8
 
+/* A 64-bit interleaved key holds floor(64/ndim) bits per dimension. This is
+ * the single authoritative budget, shared conceptually with the compiler's
+ * specialization guard (docs/LANGUAGE_SPEC.md, "Dimension limits"). */
+#define SML_MORTON_BITS(ndim) (64u / (ndim))
+/* Practical ceiling for the dense directory (16M cells = 128 MiB). Beyond
+ * this a sparse index is required; refusing beats an OOM kill. */
+#define SML_MAX_CELLS (1ULL << 24)
+
 typedef struct { uint64_t handle; } SMLCell;
+
+/* Sort key for kd partitioning. Replaces the old file-scope mutable qsort
+ * context (F21): the axis is baked into `key` before qsort, so the comparator
+ * is pure and the build is re-entrant. */
+typedef struct {
+  int64_t key;
+  uint64_t idx;
+} KDSortItem;
 
 typedef struct {
   uint64_t handle;
@@ -64,6 +80,11 @@ typedef struct SMLSpace {
   uint64_t *order;              /* entity indices sorted by anchor Morton key */
   SMLBlock *blocks;
   uint64_t block_count;
+  /* The kd-tree owns a SEPARATE permutation. Sorting s->order in place used
+   * to invalidate blocks[].first/count and their MBRs after any knn query,
+   * producing false negatives in subsequent range/radius queries (F4). */
+  uint64_t *kd_order;
+  KDSortItem *kd_scratch;
   SMLKDNode *kd;
   uint64_t kd_cap, kd_count;
   uint32_t kd_root;
@@ -82,7 +103,11 @@ static uint64_t g_spaces_created = 0, g_queries_total = 0, g_iters_total = 0;
 
 uint64_t sml_morton_encode(const int64_t *coords, uint32_t ndim) {
   uint64_t r = 0;
-  for (int b = 0; b < 21; ++b)
+  if (ndim == 0 || ndim > SML_MAX_DIMS) return r;
+  /* Exactly floor(64/ndim) bits are available per dimension. Looping a fixed
+   * 21 bits silently truncated coordinates for ndim >= 4 (F5). */
+  const int bits = (int)SML_MORTON_BITS(ndim);
+  for (int b = 0; b < bits; ++b)
     for (uint32_t d = 0; d < ndim; ++d) {
       const uint64_t bit = ((uint64_t)coords[d] >> b) & 1u;
       const int pos = b * (int)ndim + (int)d;
@@ -92,8 +117,10 @@ uint64_t sml_morton_encode(const int64_t *coords, uint32_t ndim) {
 }
 
 void sml_morton_decode(uint64_t key, uint32_t ndim, int64_t *coords) {
-  for (uint32_t d = 0; d < ndim; ++d) coords[d] = 0;
-  for (int b = 0; b < 21; ++b)
+  for (uint32_t d = 0; d < SML_MAX_DIMS; ++d) coords[d] = 0;
+  if (ndim == 0 || ndim > SML_MAX_DIMS) return;
+  const int bits = (int)SML_MORTON_BITS(ndim);
+  for (int b = 0; b < bits; ++b)
     for (uint32_t d = 0; d < ndim; ++d) {
       const int pos = b * (int)ndim + (int)d;
       if (pos >= 64) continue;
@@ -144,12 +171,16 @@ static void set_free(U64Set *s) {
 
 typedef struct { uint64_t *v; uint64_t n, cap; } IdVec;
 
-static void vec_push(IdVec *v, uint64_t x) {
+static int vec_push(IdVec *v, uint64_t x) {
   if (v->n == v->cap) {
-    v->cap = v->cap ? v->cap * 2 : 64;
-    v->v = (uint64_t *)realloc(v->v, (size_t)v->cap * sizeof(uint64_t));
+    const uint64_t cap = v->cap ? v->cap * 2 : 64;
+    uint64_t *nv = (uint64_t *)realloc(v->v, (size_t)cap * sizeof(uint64_t));
+    if (!nv) return 0;
+    v->v = nv;
+    v->cap = cap;
   }
   v->v[v->n++] = x;
+  return 1;
 }
 
 static int64_t cell_index(const SMLSpace *s, const int64_t *c) {
@@ -195,13 +226,26 @@ static SMLSpace *resolve(SMLSpaceDesc *desc) {
   uint64_t cells = 1;
   for (uint32_t d = 0; d < s->ndim; ++d) {
     s->dims[d] = desc->dims[d];
+    if (s->dims[d] <= 0) { free(s); return NULL; }
+    /* Guard the product against uint64_t wraparound (F19). */
+    if (cells > UINT64_MAX / (uint64_t)s->dims[d]) { free(s); return NULL; }
     cells *= (uint64_t)s->dims[d];
   }
+  if (cells > SML_MAX_CELLS || cells > SIZE_MAX / sizeof(SMLCell)) {
+    free(s);
+    return NULL;
+  }
   s->strides[s->ndim - 1] = 1;
-  for (uint32_t d = s->ndim - 1; d-- > 0;)
+  for (uint32_t d = s->ndim - 1; d-- > 0;) {
+    if (s->strides[d + 1] > INT64_MAX / s->dims[d + 1]) {
+      free(s);
+      return NULL;
+    }
     s->strides[d] = s->strides[d + 1] * s->dims[d + 1];
+  }
   s->cells = cells;
   s->directory = (SMLCell *)calloc((size_t)cells, sizeof(SMLCell));
+  if (!s->directory) { free(s); return NULL; }
   region_init(&s->region, 1u << 16);
   s->dirty = 1;
   desc->runtime = s;
@@ -212,8 +256,10 @@ static SMLSpace *resolve(SMLSpaceDesc *desc) {
 static uint64_t register_handle(SMLSpace *s, uint64_t entity_index) {
   if (g_handle_count + 1 >= g_handle_cap) {
     const uint64_t cap = g_handle_cap ? g_handle_cap * 2 : 1024;
-    g_handles = (SMLHandleEntry *)realloc(
+    SMLHandleEntry *nh = (SMLHandleEntry *)realloc(
         g_handles, (size_t)cap * sizeof(SMLHandleEntry));
+    if (!nh) return 0;
+    g_handles = nh;
     g_handle_cap = cap;
   }
   const uint64_t h = ++g_handle_count;  /* 0 is reserved for "vacant" */
@@ -229,6 +275,7 @@ static void rebuild_index(SMLSpace *s) {
   free(s->blocks);
   s->order = (uint64_t *)malloc((size_t)(s->entity_count ? s->entity_count : 1) *
                                 sizeof(uint64_t));
+  if (!s->order) { s->blocks = NULL; s->block_count = 0; return; }
   for (uint64_t i = 0; i < s->entity_count; ++i) s->order[i] = i;
   /* qsort_s is not portable; use a simple deterministic merge sort keyed by
    * Morton anchor to keep the order stable and reproducible. */
@@ -238,6 +285,7 @@ static void rebuild_index(SMLSpace *s) {
       const uint64_t r = m + gap < s->entity_count ? m + gap : s->entity_count;
       uint64_t i = l, j = m, k = l;
       uint64_t *tmp = (uint64_t *)malloc((size_t)(r - l) * sizeof(uint64_t));
+      if (!tmp) continue;  /* keep the partially sorted order; queries stay correct */
       while (i < m && j < r) {
         if (s->entities[s->order[i]].morton_anchor <=
             s->entities[s->order[j]].morton_anchor)
@@ -255,6 +303,7 @@ static void rebuild_index(SMLSpace *s) {
 
   const uint64_t nb = (s->entity_count + SML_MBR_BLOCK - 1) / SML_MBR_BLOCK;
   s->blocks = (SMLBlock *)calloc((size_t)(nb ? nb : 1), sizeof(SMLBlock));
+  if (!s->blocks) { s->block_count = 0; s->dirty = 1; return; }
   s->block_count = nb;
   for (uint64_t b = 0; b < nb; ++b) {
     SMLBlock *blk = &s->blocks[b];
@@ -284,35 +333,39 @@ static void ensure_index(SMLSpace *s) {
 
 /* ---- kd-tree (Bentley 1975) with MBR pruning ---------------------------- */
 
-static SMLSpace *g_kd_sort_space = NULL;
-static uint32_t g_kd_sort_axis = 0;
-
-static int kd_cmp(const void *pa, const void *pb) {
-  const uint64_t ia = *(const uint64_t *)pa;
-  const uint64_t ib = *(const uint64_t *)pb;
-  const int64_t va = g_kd_sort_space->entities[ia].at[g_kd_sort_axis];
-  const int64_t vb = g_kd_sort_space->entities[ib].at[g_kd_sort_axis];
-  if (va != vb) return va < vb ? -1 : 1;
-  return ia < ib ? -1 : (ia > ib ? 1 : 0);
+/* The comparator is pure: the axis is baked into KDSortItem::key before
+ * qsort, so no file-scope mutable context is needed (F21). One scratch buffer
+ * is reused for every partition, avoiding an allocation per merge pass. */
+static int kd_item_cmp(const void *pa, const void *pb) {
+  const KDSortItem *a = (const KDSortItem *)pa;
+  const KDSortItem *b = (const KDSortItem *)pb;
+  if (a->key != b->key) return a->key < b->key ? -1 : 1;
+  if (a->idx != b->idx) return a->idx < b->idx ? -1 : 1;
+  return 0;
 }
 
 static void kd_sort_range(SMLSpace *s, uint32_t l, uint32_t r, uint32_t axis) {
-  g_kd_sort_space = s;
-  g_kd_sort_axis = axis;
-  qsort(s->order + l, (size_t)(r - l), sizeof(uint64_t), kd_cmp);
+  const uint32_t n = r - l;
+  if (n < 2 || !s->kd_scratch) return;
+  for (uint32_t k = 0; k < n; ++k) {
+    const uint64_t e = s->kd_order[l + k];
+    s->kd_scratch[k].key = s->entities[e].at[axis];
+    s->kd_scratch[k].idx = e;
+  }
+  qsort(s->kd_scratch, (size_t)n, sizeof(KDSortItem), kd_item_cmp);
+  for (uint32_t k = 0; k < n; ++k) s->kd_order[l + k] = s->kd_scratch[k].idx;
 }
 
 static uint32_t kd_new_node(SMLSpace *s) {
-  if (s->kd_count == s->kd_cap) {
-    s->kd_cap = s->kd_cap ? s->kd_cap * 2 : 256;
-    s->kd = (SMLKDNode *)realloc(s->kd,
-                                (size_t)s->kd_cap * sizeof(SMLKDNode));
-  }
+  /* kd_ensure pre-allocates 2*n+1 nodes for a balanced tree; never grow
+   * (and never dereference a failed realloc) mid-build. */
+  if (s->kd_count >= s->kd_cap) return UINT32_MAX;
   return (uint32_t)s->kd_count++;
 }
 
 static uint32_t kd_build(SMLSpace *s, uint32_t l, uint32_t r, uint32_t depth) {
   const uint32_t n = kd_new_node(s);
+  if (n == UINT32_MAX) return UINT32_MAX;
   SMLKDNode *nd = &s->kd[n];
   nd->l = l; nd->r = r; nd->left = nd->right = UINT32_MAX;
   nd->leaf = (r - l) <= SML_KD_LEAF;
@@ -321,7 +374,7 @@ static uint32_t kd_build(SMLSpace *s, uint32_t l, uint32_t r, uint32_t depth) {
     nd->hi[d] = INT64_MIN;
   }
   for (uint32_t k = l; k < r; ++k) {
-    const SMLEntity *e = &s->entities[s->order[k]];
+    const SMLEntity *e = &s->entities[s->kd_order[k]];
     for (uint32_t d = 0; d < s->ndim; ++d) {
       if (e->at[d] < nd->lo[d]) nd->lo[d] = e->at[d];
       if (e->hi[d] > nd->hi[d]) nd->hi[d] = e->hi[d];
@@ -336,55 +389,109 @@ static uint32_t kd_build(SMLSpace *s, uint32_t l, uint32_t r, uint32_t depth) {
   return n;
 }
 
-static void kd_ensure(SMLSpace *s) {
+static int kd_ensure(SMLSpace *s) {
   ensure_index(s);
-  if (s->kd_built && s->kd_root != UINT32_MAX) return;
+  if (!s->order) return 0;
+  if (s->kd_built && s->kd_root != UINT32_MAX) return 1;
+  const uint64_t n = s->entity_count ? s->entity_count : 1;
+  free(s->kd_order);
+  free(s->kd_scratch);
+  free(s->kd);
+  s->kd_order = (uint64_t *)malloc((size_t)n * sizeof(uint64_t));
+  s->kd_scratch = (KDSortItem *)malloc((size_t)n * sizeof(KDSortItem));
+  s->kd_cap = 2 * n + 1;
+  s->kd = (SMLKDNode *)malloc((size_t)s->kd_cap * sizeof(SMLKDNode));
   s->kd_count = 0;
-  if (s->entity_count == 0) {
-    s->kd_root = kd_build(s, 0, 0, 0);
-  } else {
-    s->kd_root = kd_build(s, 0, (uint32_t)s->entity_count, 0);
-  }
-  s->kd_built = 1;
+  s->kd_root = UINT32_MAX;
+  s->kd_built = 0;
+  if (!s->kd_order || !s->kd_scratch || !s->kd) return 0;
+  for (uint64_t i = 0; i < s->entity_count; ++i)
+    s->kd_order[i] = s->order[i];  /* copy the Morton permutation */
+  s->kd_root = kd_build(s, 0, (uint32_t)s->entity_count, 0);
+  s->kd_built = s->kd_root != UINT32_MAX;
+  return s->kd_built;
 }
 
 typedef struct { double d2; uint64_t handle; } KNNBest;
 
-static void knn_insert(KNNBest *best, uint64_t k, double d2, uint64_t h) {
-  if (k == 0) return;
-  uint64_t pos = k;
-  for (uint64_t i = 0; i < k; ++i) {
-    if (best[i].handle == 0 || d2 < best[i].d2) { pos = i; break; }
-  }
-  if (pos == k) return;
-  for (uint64_t i = k - 1; i > pos; --i) best[i] = best[i - 1];
-  best[pos].d2 = d2;
-  best[pos].handle = h;
+/* Bounded max-heap of the k nearest candidates: O(n log k) instead of the
+ * former O(n*k) shift insertion (F20). Ties break on handle for determinism. */
+typedef struct { KNNBest *v; uint64_t n, k; } KNNHeap;
+
+static int knn_greater(const KNNBest *a, const KNNBest *b) {
+  if (a->d2 != b->d2) return a->d2 > b->d2;
+  return a->handle > b->handle;
 }
 
-static double knn_worst(const KNNBest *best, uint64_t k) {
-  for (uint64_t i = k; i-- > 0;)
-    if (best[i].handle) return best[i].d2;
-  return INFINITY;
+static void knn_sift_up(KNNHeap *h, uint64_t i) {
+  while (i > 0) {
+    const uint64_t p = (i - 1) / 2;
+    if (!knn_greater(&h->v[i], &h->v[p])) break;
+    const KNNBest t = h->v[i];
+    h->v[i] = h->v[p];
+    h->v[p] = t;
+    i = p;
+  }
+}
+
+static void knn_sift_down(KNNHeap *h, uint64_t i) {
+  for (;;) {
+    const uint64_t l = 2 * i + 1, r = l + 1;
+    uint64_t m = i;
+    if (l < h->n && knn_greater(&h->v[l], &h->v[m])) m = l;
+    if (r < h->n && knn_greater(&h->v[r], &h->v[m])) m = r;
+    if (m == i) break;
+    const KNNBest t = h->v[i];
+    h->v[i] = h->v[m];
+    h->v[m] = t;
+    i = m;
+  }
+}
+
+static void knn_offer(KNNHeap *h, double d2, uint64_t handle) {
+  if (h->k == 0 || handle == 0) return;
+  if (h->n < h->k) {
+    h->v[h->n].d2 = d2;
+    h->v[h->n].handle = handle;
+    knn_sift_up(h, h->n);
+    ++h->n;
+    return;
+  }
+  KNNBest cand = {d2, handle};
+  if (!knn_greater(&h->v[0], &cand)) return;
+  h->v[0] = cand;
+  knn_sift_down(h, 0);
+}
+
+static double knn_worst(const KNNHeap *h) {
+  /* Until k candidates have been found the true k-th distance is unbounded;
+   * returning the current worst here used to prune valid subtrees early. */
+  return h->n < h->k ? INFINITY : h->v[0].d2;
+}
+
+static int knn_result_cmp(const void *pa, const void *pb) {
+  const KNNBest *a = (const KNNBest *)pa;
+  const KNNBest *b = (const KNNBest *)pb;
+  if (a->d2 != b->d2) return a->d2 < b->d2 ? -1 : 1;
+  if (a->handle != b->handle) return a->handle < b->handle ? -1 : 1;
+  return 0;
 }
 
 static void knn_search(SMLSpace *s, uint32_t node, const int64_t *center,
-                       uint64_t k, KNNBest *best) {
+                       KNNHeap *heap) {
   if (node == UINT32_MAX) return;
   const SMLKDNode *nd = &s->kd[node];
   const double mbr = box_min_dist2(s, nd->lo, nd->hi, center);
-  if (mbr > knn_worst(best, k)) {
+  if (mbr > knn_worst(heap)) {
     ++s->stat_kd_pruned;
     return;
   }
   if (nd->leaf) {
     for (uint32_t i = nd->l; i < nd->r; ++i) {
-      const SMLEntity *e = &s->entities[s->order[i]];
+      const SMLEntity *e = &s->entities[s->kd_order[i]];
       const double d2 = box_min_dist2(s, e->at, e->hi, center);
-      if (d2 <= knn_worst(best, k))
-        knn_insert(best, k, d2, e->handle);
-      else
-        ++s->stat_mbr_pruned;
+      if (d2 <= knn_worst(heap)) knn_offer(heap, d2, e->handle);
+      else ++s->stat_mbr_pruned;
     }
     return;
   }
@@ -394,8 +501,8 @@ static void knn_search(SMLSpace *s, uint32_t node, const int64_t *center,
           box_min_dist2(s, s->kd[a].lo, s->kd[a].hi, center)) {
     const uint32_t t = a; a = b; b = t;
   }
-  knn_search(s, a, center, k, best);
-  knn_search(s, b, center, k, best);
+  knn_search(s, a, center, heap);
+  knn_search(s, b, center, heap);
 }
 
 /* ---- Query collection --------------------------------------------------- */
@@ -492,6 +599,7 @@ typedef struct SMLIterator {
 
 static int64_t make_iterator(SMLSpace *s, SMLIterKind kind) {
   SMLIterator *it = (SMLIterator *)calloc(1, sizeof(SMLIterator));
+  if (!it) return 0;
   it->space = s;
   it->kind = kind;
   it->current = 0;
@@ -549,6 +657,7 @@ int64_t sml_entity_alloc(SMLSpaceDesc *desc, const void *record) {
   for (uint32_t d = 0; d < s->ndim; ++d) {
     if (ext[d] < 1 || at[d] < 0 || at[d] + ext[d] > s->dims[d]) return 0;
     hi[d] = at[d] + ext[d] - 1;
+    if (ncells > UINT64_MAX / (uint64_t)ext[d]) return 0;
     ncells *= (uint64_t)ext[d];
   }
   /* Validation pass: reject overlapping footprints. */
@@ -567,11 +676,15 @@ int64_t sml_entity_alloc(SMLSpaceDesc *desc, const void *record) {
   (void)ncells;
 
   if (s->entity_count == s->entity_cap) {
-    s->entity_cap = s->entity_cap ? s->entity_cap * 2 : 256;
-    s->entities = (SMLEntity *)realloc(
-        s->entities, (size_t)s->entity_cap * sizeof(SMLEntity));
+    const uint64_t cap = s->entity_cap ? s->entity_cap * 2 : 256;
+    SMLEntity *ne = (SMLEntity *)realloc(s->entities,
+                                         (size_t)cap * sizeof(SMLEntity));
+    if (!ne) return 0;
+    s->entities = ne;
+    s->entity_cap = cap;
   }
   uint8_t *rec = (uint8_t *)region_alloc(&s->region, (size_t)desc->entity_bytes, 8);
+  if (!rec) return 0;
   memcpy(rec, record, (size_t)desc->entity_bytes);
   const uint64_t eidx = s->entity_count++;
   SMLEntity *e = &s->entities[eidx];
@@ -583,6 +696,10 @@ int64_t sml_entity_alloc(SMLSpaceDesc *desc, const void *record) {
   for (uint32_t d = s->ndim; d < SML_MAX_DIMS; ++d) { e->at[d] = 0; e->hi[d] = 0; }
   e->morton_anchor = sml_morton_encode(at, s->ndim);
   e->handle = register_handle(s, eidx);
+  if (e->handle == 0) {
+    --s->entity_count;  /* allocation failed; leave the space consistent */
+    return 0;
+  }
 
   for (uint32_t d = 0; d < s->ndim; ++d) c[d] = at[d];
   for (;;) {
@@ -616,6 +733,7 @@ void *sml_entity_field(int64_t handle, int64_t byte_offset) {
 }
 
 static int64_t finish_ids(SMLSpace *s, SMLIterator *it, IdVec *out) {
+  if (!it) { free(out->v); return 0; }
   it->ids = out->v;
   it->id_count = out->n;
   it->pos = 0;
@@ -658,13 +776,24 @@ int64_t sml_query_radius(SMLSpaceDesc *desc, const void *center, double r) {
 int64_t sml_query_knn(SMLSpaceDesc *desc, const void *center, int64_t k) {
   SMLSpace *s = resolve(desc);
   if (!s || k <= 0) return 0;
-  kd_ensure(s);
-  const uint64_t kk = (uint64_t)k;
-  KNNBest *best = (KNNBest *)calloc((size_t)kk, sizeof(KNNBest));
-  knn_search(s, s->kd_root, (const int64_t *)center, kk, best);
   IdVec out = {0};
-  for (uint64_t i = 0; i < kk; ++i)
-    if (best[i].handle) vec_push(&out, best[i].handle);
+  /* Clamping k avoids a huge calloc (e.g. k = INT64_MAX) and keeps the heap
+   * bounded by the number of entities (F19/F20). */
+  const uint64_t kk = (uint64_t)k < s->entity_count
+                          ? (uint64_t)k : s->entity_count;
+  if (kk == 0 || !kd_ensure(s)) {
+    SMLIterator *it = (SMLIterator *)(intptr_t)make_iterator(s, IT_IDS);
+    return finish_ids(s, it, &out);
+  }
+  KNNBest *best = (KNNBest *)calloc((size_t)kk, sizeof(KNNBest));
+  if (!best) {
+    SMLIterator *it = (SMLIterator *)(intptr_t)make_iterator(s, IT_IDS);
+    return finish_ids(s, it, &out);
+  }
+  KNNHeap heap = {best, 0, kk};
+  knn_search(s, s->kd_root, (const int64_t *)center, &heap);
+  qsort(best, (size_t)heap.n, sizeof(KNNBest), knn_result_cmp);
+  for (uint64_t i = 0; i < heap.n; ++i) vec_push(&out, best[i].handle);
   free(best);
   SMLIterator *it = (SMLIterator *)(intptr_t)make_iterator(s, IT_IDS);
   return finish_ids(s, it, &out);
@@ -674,6 +803,7 @@ int64_t sml_query_codes(SMLSpaceDesc *desc, const int64_t *codes, int64_t n) {
   SMLSpace *s = resolve(desc);
   if (!s || n <= 0) return 0;
   SMLIterator *it = (SMLIterator *)(intptr_t)make_iterator(s, IT_CODES);
+  if (!it) return 0;
   it->codes = codes;
   it->code_count = (uint64_t)n;
   set_init(&it->seen, (uint64_t)n + 16);

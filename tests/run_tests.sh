@@ -112,8 +112,11 @@ for pair in "attention:sml_query_codes" "range_query:sml_query_codes"; do
   name="${pair%%:*}"
   sym="${pair##*:}"
   asm="$TMP/${name}_spec.s"
-  timeout 20 "$SMLC" -O3 --keep-asm --asm "$asm" --runtime-dir "$RUNTIME_DIR" \
-      -o "$TMP/${name}_spec.bin" "examples/${name}.sml" > /dev/null 2>&1
+  # The cost model only specializes HOT queries; force it here so the fast
+  # path itself stays covered even for these one-shot example queries.
+  timeout 20 "$SMLC" -O3 --force-spatial-specialize --keep-asm --asm "$asm" \
+      --runtime-dir "$RUNTIME_DIR" -o "$TMP/${name}_spec.bin" \
+      "examples/${name}.sml" > /dev/null 2>&1
   if [ -f "$asm" ] && grep -q "$sym" "$asm" && grep -q 'sml_qcodes_' "$asm"; then
     report 0 "$name: constant query lowered to $sym"
   else
@@ -156,6 +159,145 @@ done
 report $? "--version"
 "$SMLC" --help > "$TMP/help.out" 2>&1 && grep -q 'Usage' "$TMP/help.out"
 report $? "--help"
+
+# --------------------------------------------------------------------------
+# 7. Correctness reproductions (F1-F9, F17-F24, F26). These are the cases the
+#    original 50-case suite did not cover: callee-saved preservation, >6 GPR /
+#    >8 SSE arguments, aggregate promotion outside let declarations, query
+#    composability, high-dimensional Morton budgets, and the CLI contract.
+#    Each case must produce identical output at every optimization level --
+#    -O3 inlining must not mask a backend bug.
+# --------------------------------------------------------------------------
+section "backend / runtime correctness reproductions"
+
+expect_run() {
+  local name="$1" expected="$2" src="$3"
+  shift 3
+  for lvl in -O0 -O1 -O2 -O3 -Os; do
+    timeout 30 "$SMLC" "$lvl" "$@" --run \
+        --runtime-dir "$RUNTIME_DIR" -o "$TMP/${name}_${lvl#-}.bin" \
+        "tests/repro/${src}" > "$TMP/${name}.out" 2>&1
+    local rc=$?
+    local got
+    got="$(tr '\n' '|' < "$TMP/${name}.out")"
+    if [ "$rc" -eq 0 ] && [ "$got" = "$expected" ]; then
+      report 0 "$name $lvl: $got"
+    else
+      report 1 "$name $lvl: expected '$expected', got '$got' (exit $rc)"
+    fi
+  done
+}
+
+expect_run "call12"      "78|"           "call12.sml"        # F2/F3: 12 GPR params
+expect_run "fargs9"      "45|"           "fargs9.sml"        # F3: 9 SSE params
+expect_run "agg_promote" "10|10|14|10|" "agg_promote.sml"   # F8/F9
+expect_run "query_order" "3|16|"         "query_order.sml"   # F4: knn -> range
+expect_run "ndim4"       "1|1|"          "ndim4.sml"         # F5/F24: 4-D
+# Forcing specialization must NOT change any answer (F5/F6/F7 profitability
+# and soundness gates must decline or emit an identical table).
+expect_run "ndim4_force" "1|1|" "ndim4.sml" --force-spatial-specialize
+expect_run "query_force" "3|16|" "query_order.sml" --force-spatial-specialize
+
+# F17: `smlc --run` must propagate the compiled program's exit status.
+timeout 30 "$SMLC" -O2 --run --runtime-dir "$RUNTIME_DIR" \
+    -o "$TMP/exit7.bin" tests/repro/exit7.sml > "$TMP/exit7.out" 2>&1
+rc=$?
+[ "$rc" -eq 7 ] && [ ! -s "$TMP/exit7.out" ]
+report $? "--run exit code is 7 (was silently 0)"
+
+# F17: warnings must be printed, and -Werror must actually fail.
+timeout 20 "$SMLC" --emit-llvm -o "$TMP/warn.ll" \
+    tests/repro/warn_only.sml > "$TMP/warn.out" 2>&1
+rc=$?
+[ "$rc" -eq 0 ] && grep -qi 'warning' "$TMP/warn.out"
+report $? "warning-only module prints its diagnostic"
+timeout 20 "$SMLC" --emit-llvm -Werror -o "$TMP/werr.ll" \
+    tests/repro/warn_only.sml > "$TMP/werr.out" 2>&1
+rc=$?
+[ "$rc" -ne 0 ] && grep -q 'warnings treated as errors' "$TMP/werr.out"
+report $? "-Werror promotes warnings to a hard failure"
+
+# F22: a dot in a DIRECTORY name must not be mistaken for a file extension.
+mkdir -p "$TMP/dir.with.dot"
+cp tests/repro/exit7.sml "$TMP/dir.with.dot/exit7.sml"
+timeout 30 "$SMLC" -O2 --runtime-dir "$RUNTIME_DIR" \
+    "$TMP/dir.with.dot/exit7.sml" > /dev/null 2>&1
+[ -f "$TMP/dir.with.dot/exit7.out" ]
+report $? "default ELF path respects dotted directory names"
+
+# F1: a generated callee must preserve every callee-saved GPR. This is an
+# assembly-level ABI probe from C, not a stdout-only comparison.
+"$SMLC" -O0 --keep-asm --asm "$TMP/probe.s" \
+    -o "$TMP/probe.bin" tests/abi/probe.sml > /dev/null 2>&1
+gcc -no-pie -O1 -o "$TMP/abi_harness" tests/abi/callee_saved.S \
+    "$TMP/probe.s" "$TMP/sml_region.o" "$TMP/sml_space.o" -lm \
+    > "$TMP/abi_build.log" 2>&1
+if [ -x "$TMP/abi_harness" ]; then
+  timeout 10 "$TMP/abi_harness" > "$TMP/abi.out" 2>&1
+  rc=$?
+  [ "$rc" -eq 0 ] && grep -q '^OK$' "$TMP/abi.out"
+  report $? "callee-saved rbx/r12-r15 preserved across generated call"
+else
+  report 1 "callee-saved ABI harness failed to build"
+fi
+
+# F4/F26: spatial oracle cross-checks range/radius against the dense
+# directory before AND after a knn query, plus k clamping (F19/F20).
+gcc -no-pie -O1 -std=c11 -Wall -Wextra -o "$TMP/spatial_oracle" \
+    tests/abi/spatial_oracle.c "$TMP/sml_region.o" "$TMP/sml_space.o" \
+    "-I$RUNTIME_DIR" -lm > "$TMP/oracle_build.log" 2>&1
+if [ -x "$TMP/spatial_oracle" ]; then
+  timeout 20 "$TMP/spatial_oracle" > "$TMP/oracle.out" 2>&1
+  rc=$?
+  [ "$rc" -eq 0 ] && grep -q '^OK$' "$TMP/oracle.out"
+  report $? "spatial oracle: query composability + knn heap + k clamp"
+else
+  report 1 "spatial oracle failed to build"
+fi
+
+# --------------------------------------------------------------------------
+# 8. Optional LLVM backend. `--emit-llvm` needs NO LLVM installation, so it is
+#    always checked. When an LLVM verifier / toolchain is present we also
+#    validate the IR and round-trip a program through LLVM's own codegen.
+# --------------------------------------------------------------------------
+section "LLVM IR backend"
+timeout 20 "$SMLC" --emit-llvm -O2 --asm "$TMP/hello.ll" \
+    examples/hello.sml > "$TMP/llvm_emit.out" 2>&1
+rc=$?
+[ "$rc" -eq 0 ] && [ -s "$TMP/hello.ll" ] && grep -q '^define ' "$TMP/hello.ll"
+report $? "--emit-llvm produces a complete translation unit"
+
+"$SMLC" --help > "$TMP/help2.out" 2>&1
+grep -q -- '--llvm' "$TMP/help2.out" && grep -q -- '--emit-llvm' "$TMP/help2.out"
+report $? "--help documents the LLVM backend"
+
+if command -v llvm-as >/dev/null 2>&1 || \
+   python3 -c 'import llvmlite.binding' >/dev/null 2>&1; then
+  bash tests/llvm_ir_check.sh "$SMLC" "$(command -v llvm-as || true)" \
+      examples > "$TMP/llvm_check.log" 2>&1
+  rc=$?
+  [ "$rc" -eq 0 ] && ! grep -q '^FAIL' "$TMP/llvm_check.log"
+  report $? "LLVM verifier accepts the IR of every example"
+else
+  report 0 "LLVM verifier not installed (syntax check deferred to target machine)"
+fi
+
+if python3 -c 'import llvmlite.binding' >/dev/null 2>&1; then
+  python3 tools/llvm_cc.py -O2 -no-pie -Wno-override-module \
+      -o "$TMP/hello_llvm.bin" "$TMP/hello.ll" \
+      "$RUNTIME_DIR/sml_region.c" "$RUNTIME_DIR/sml_space.c" \
+      "-I$RUNTIME_DIR" -lm > "$TMP/llvm_link.log" 2>&1
+  if [ -x "$TMP/hello_llvm.bin" ]; then
+    timeout 10 "$TMP/hello_llvm.bin" > "$TMP/hello_llvm.out" 2>&1
+    diff -u tests/golden/hello.expected "$TMP/hello_llvm.out" \
+        > "$TMP/llvm_diff.out" 2>&1
+    report $? "LLVM codegen round-trip matches the native golden output"
+  else
+    report 1 "LLVM codegen round-trip failed to link"
+  fi
+else
+  report 0 "llvmlite absent (LLVM codegen smoke deferred to target machine)"
+fi
 
 # --------------------------------------------------------------------------
 printf '\n======== %d passed, %d failed ========\n' "$PASS" "$FAIL"

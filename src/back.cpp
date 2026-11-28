@@ -80,7 +80,13 @@ RegAllocResult allocateRegisters(Function& fn) {
     for (Inst* i : bb->insts)
       if (i->op != Op::Slot && i->ty && !i->ty->isVoid()) homeValues.push_back(i);
 
-  uint32_t off = 0;
+  // `off` counts bytes below rbp. The prologue already consumes 8 bytes for
+  // the saved rbp plus 40 bytes for the five pushed callee-saved GPRs
+  // (rbx, r12..r15). Locals MUST start below that 40-byte save region: with
+  // the old `off = 0` layout the first five home slots aliased the saved
+  // registers, so every function returned with a corrupted rbx (F1).
+  constexpr uint32_t kSaveArea = 40u;
+  uint32_t off = kSaveArea;
   for (Value* v : homeValues) {
     off += 8;
     ra.home[v] = off;  // stored below rbp as -off
@@ -92,14 +98,43 @@ RegAllocResult allocateRegisters(Function& fn) {
         ra.slotOffset[i] = -int64_t(off);
       }
 
-  ra.maxCallArgs = std::max<uint32_t>(fn.maxCallArgs, 1u);
+  // Recompute call arity from the IR instead of trusting Function::maxCallArgs.
+  // The inliner clones Call instructions directly through Region::make and
+  // never updates that bookkeeping field (F16); under-sizing the temp area
+  // would overflow the frame once the frame layout is otherwise correct.
+  uint32_t maxCallArgs = 1;
+  uint32_t maxStackArgs = 0;
+  for (BasicBlock* bb : fn.blocks) {
+    for (Inst* i : bb->insts) {
+      if (i->op != Op::Call) continue;
+      maxCallArgs = std::max<uint32_t>(maxCallArgs, uint32_t(i->args.size()));
+      uint32_t gi = 0, si = 0, st = 0;
+      for (Value* a : i->args) {
+        if (regClassOf(a->ty) == RegClass::SSE) {
+          if (si < 8) ++si;
+          else ++st;
+        } else {
+          if (gi < 6) ++gi;
+          else ++st;
+        }
+      }
+      maxStackArgs = std::max(maxStackArgs, st);
+    }
+  }
+  ra.maxCallArgs = maxCallArgs;
+  ra.maxStackArgs = maxStackArgs;
+
   ra.argTempBase = off;
-  off += 8u * ra.maxCallArgs;
-  // The prologue pushes 5 callee-saved registers (40 bytes) after `push rbp`.
-  // rbp is 16-byte aligned, so the frame size is chosen such that rsp is
-  // 16-byte aligned at every call site.
-  const uint32_t aligned = ((off + 40u + 15u) / 16u) * 16u;
-  ra.frameSize = aligned - 40u;
+  off += 8u * maxCallArgs;
+
+  // SysV places stack-passed arguments at [rsp+0], [rsp+8], ... at the call
+  // site, i.e. at the very bottom of the frame. Reserve that region below all
+  // staged temps so the two areas never alias (F2). rsp = rbp - aligned must
+  // be 16-byte aligned; since the pushes consumed 40 bytes (40 % 16 == 8),
+  // frameSize = aligned - 40 restores that invariant.
+  const uint32_t outgoingBytes = 8u * maxStackArgs;
+  const uint32_t aligned = ((off + outgoingBytes + 15u) / 16u) * 16u;
+  ra.frameSize = aligned - kSaveArea;
 
   // Build live intervals. A single conservative [start, end] range is used;
   // phi-related values are pinned, so loop-carried ranges never need holes.
@@ -307,14 +342,34 @@ class Emitter {
     line("push r14");
     line("push r15");
     if (ra_.frameSize) line("sub rsp, " + std::to_string(ra_.frameSize));
-    int gi = 0, si = 0;
+    // Register arguments occupy rdi..r9 / xmm0..xmm7 independently. Every
+    // argument that exhausts its own class gets an 8-byte stack slot, and
+    // those slots are numbered in ORIGINAL argument order (SysV AMD64).
+    // The first stack slot is at [rbp+16]: [rbp] is the saved rbp and
+    // [rbp+8] is the return address.
+    uint32_t gi = 0, si = 0, st = 0;
     for (Argument* a : fn_->args) {
+      const std::string home = offStr(a);
+      const std::string slot =
+          "[rbp+" + std::to_string(16u + 8u * st) + "]";
       if (regClassOf(a->ty) == RegClass::SSE) {
-        if (si < 8) line("movsd QWORD PTR " + offStr(a) + ", " + abiSse(si));
-        ++si;
+        if (si < 8) {
+          line("movsd QWORD PTR " + home + ", " + abiSse(int(si)));
+          ++si;
+        } else {
+          line("movsd xmm14, QWORD PTR " + slot);
+          line("movsd QWORD PTR " + home + ", xmm14");
+          ++st;
+        }
       } else {
-        if (gi < 6) line("mov QWORD PTR " + offStr(a) + ", " + abiGpr(gi));
-        ++gi;
+        if (gi < 6) {
+          line("mov QWORD PTR " + home + ", " + abiGpr(int(gi)));
+          ++gi;
+        } else {
+          line("mov rax, QWORD PTR " + slot);
+          line("mov QWORD PTR " + home + ", rax");
+          ++st;
+        }
       }
     }
   }
@@ -385,22 +440,36 @@ class Emitter {
       line((cls == RegClass::SSE ? "movsd QWORD PTR " : "mov QWORD PTR ") +
            tmp + ", " + s);
     }
-    int gi = 0, si = 0;
+    // Every argument has already been staged into its own frame temporary,
+    // which lives strictly ABOVE the reserved outgoing-argument area. We can
+    // therefore materialise registers and stack slots in any order without
+    // clobbering a temp. `st` is a single counter over all stack-passed args
+    // in original order, shared by the GPR and SSE classes (F2/F3).
+    uint32_t gi = 0, si = 0, st = 0;
     for (std::size_t k = 0; k < i->args.size(); ++k) {
       const RegClass cls = regClassOf(i->args[k]->ty);
       const std::string tmp = "[rbp-" +
           std::to_string(ra_.argTempBase + 8u * uint32_t(k + 1)) + "]";
+      const std::string slot =
+          "[rsp+" + std::to_string(8u * st) + "]";
       if (cls == RegClass::SSE) {
-        if (si < 8) line("movsd " + abiSse(si) + ", QWORD PTR " + tmp);
-        ++si;
-      } else {
-        if (gi < 6)
-          line("mov " + abiGpr(gi) + ", QWORD PTR " + tmp);
-        else {
-          line("mov rax, QWORD PTR " + tmp);
-          line("mov QWORD PTR [rsp+" + std::to_string(8 * (gi - 6)) + "], rax");
+        if (si < 8) {
+          line("movsd " + abiSse(int(si)) + ", QWORD PTR " + tmp);
+          ++si;
+        } else {
+          line("movsd xmm14, QWORD PTR " + tmp);
+          line("movsd QWORD PTR " + slot + ", xmm14");
+          ++st;
         }
-        ++gi;
+      } else {
+        if (gi < 6) {
+          line("mov " + abiGpr(int(gi)) + ", QWORD PTR " + tmp);
+          ++gi;
+        } else {
+          line("mov rax, QWORD PTR " + tmp);
+          line("mov QWORD PTR " + slot + ", rax");
+          ++st;
+        }
       }
     }
     line("call " + i->callee);
@@ -624,6 +693,10 @@ class Emitter {
           if (c == RegClass::SSE) line("movsd xmm0, " + v);
           else line("mov rax, " + v);
         }
+        // SysV AMD64 returns the hidden sret pointer in rax. Generated
+        // callers ignore it, but C/foreign callers are entitled to it (F18).
+        if (fn_->hasSret && !fn_->args.empty())
+          line("mov rax, QWORD PTR " + offStr(fn_->args[0]));
         emitEpilogue();
         return;
       }

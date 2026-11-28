@@ -847,11 +847,26 @@ void Sema::declareSpaces() {
       d_.error(d->loc, "space dimension does not match its entity or dimension list");
       continue;
     }
+    // The dense directory is O(cells) memory, so the product is the hard
+    // limit (2^24 cells = 128 MiB, matching SML_MAX_CELLS in the runtime).
+    // A dimension may be larger than floor(64/ndim) Morton bits -- the
+    // Morton anchor is only an ordering hint -- but specialization MUST then
+    // decline the query (see spaceDims/mortonFits in opt.cpp). Previously
+    // the three stages disagreed and high-dimensional queries silently
+    // looked up the wrong cell (F5/F19/F24).
+    const int64_t lim = int64_t(1) << 24;
+    uint64_t cells = 1;
     bool ok = true;
-    for (int64_t v : d->dims)
-      if (v <= 0 || v > (1ll << 24)) ok = false;
-    if (!ok) {
-      d_.error(d->loc, "every space dimension must be in [1, 2^24]");
+    for (int64_t v : d->dims) {
+      if (v <= 0 || v > lim) { ok = false; break; }
+      if (cells > kMaxSpaceCells / uint64_t(v)) { ok = false; break; }
+      cells *= uint64_t(v);
+    }
+    if (!ok || cells == 0 || cells > kMaxSpaceCells) {
+      d_.error(d->loc, "space too large: each dimension must be in [1, " +
+                           std::to_string(lim) + "] and the cell product " +
+                           "must not exceed " +
+                           std::to_string(kMaxSpaceCells));
       continue;
     }
     SpaceInfo* s = new SpaceInfo();
@@ -903,17 +918,20 @@ bool Sema::assignable(const Type* dst, const Type* src) const {
   if (tc_.equal(dst, src)) return true;
   if (!dst || !src) return false;
   if (dst->kind == TK::F64 && src->kind == TK::I64) return true;
+  // An all-integer aggregate literal is inferred as Coord<N>; allow it to
+  // initialise Tensor<f64,N> with implicit element promotion. This MUST be
+  // checked before sameShape(), which requires identical `kind` -- Coord and
+  // Tensor can never satisfy it, so the old placement made this branch dead
+  // code (F8).
+  if (dst->kind == TK::Tensor && src->kind == TK::Coord && dst->elem &&
+      dst->elem->kind == TK::F64 && dst->extent == src->extent)
+    return true;
   if (dst->isAggregate() && src->isAggregate() && tc_.sameShape(dst, src)) {
     if (dst->kind == TK::Coord && src->kind == TK::Coord) return true;
     if (dst->kind == TK::Tensor && src->kind == TK::Tensor)
       return tc_.equal(dst->elem, src->elem) ||
              (dst->elem->kind == TK::F64 && src->elem->kind == TK::I64) ||
              (dst->elem->kind == TK::F64 && src->elem == nullptr);
-    // An all-integer aggregate literal is inferred as Coord<N>; allow it to
-    // initialise Tensor<f64,N> with implicit element promotion.
-    if (dst->kind == TK::Tensor && src->kind == TK::Coord && dst->elem &&
-        dst->elem->kind == TK::F64 && dst->extent == src->extent)
-      return true;
     return false;
   }
   return false;
@@ -924,6 +942,23 @@ void Sema::requireType(const Type* actual, const Type* expected, SourceLoc loc,
   if (!assignable(expected, actual))
     d_.error(loc, context + ": expected " + expected->describe() + ", got " +
                       (actual ? actual->describe() : "<none>"));
+}
+
+/// Overload used at every coercion site: after type-checking, annotate an
+/// aggregate literal with the EXPECTED type so IR generation emits f64 stores
+/// for each element instead of raw i64 bit patterns. Centralising this here
+/// (rather than only in Let/VarDecl) fixes call arguments, assignments and
+/// return values in one place (F9). Scalar i64->f64 is deliberately NOT
+/// written back: lowerCoerced() emits the I2F instruction from the original
+/// integer-typed expression.
+void Sema::requireType(Expr* e, const Type* expected, SourceLoc loc,
+                       const std::string& context) {
+  const Type* actual = e ? e->ty : nullptr;
+  requireType(actual, expected, loc, context);
+  if (!e || !actual || !expected || !assignable(expected, actual)) return;
+  if (expected->isAggregate() && e->kind == ExprKind::Aggregate &&
+      !tc_.equal(expected, actual))
+    e->ty = expected;
 }
 
 std::string Sema::signature(const std::vector<const Type*>& ts) const {
@@ -1168,23 +1203,24 @@ const Type* Sema::checkBuiltin(Expr* e, Builtin b) {
                                std::to_string(extra) + " payload field value(s)");
           return e->ty = tc_.errorType();
         }
-        requireType(ts[1], coord, e->loc, "alloc 'at'");
-        requireType(ts[2], coord, e->loc, "alloc 'ext'");
+        requireType(e->args[1], coord, e->loc, "alloc 'at'");
+        requireType(e->args[2], coord, e->loc, "alloc 'ext'");
         for (std::size_t i = 0; i < extra; ++i)
-          requireType(ts[3 + i], space->entity->fields[i + 2].type, e->loc,
+          requireType(e->args[3 + i], space->entity->fields[i + 2].type,
+                      e->loc,
                       "alloc payload field '" +
                           std::string(space->entity->fields[i + 2].name) + "'");
         return e->ty = handle;
       }
       if (b == Builtin::At) {
         if (!arity(2)) return e->ty = tc_.errorType();
-        requireType(ts[1], coord, e->loc, "at coordinate");
+        requireType(e->args[1], coord, e->loc, "at coordinate");
         return e->ty = handle;
       }
       if (!arity(3)) return e->ty = tc_.errorType();
-      requireType(ts[1], coord, e->loc, "query coordinate");
-      if (b == Builtin::Range) requireType(ts[2], coord, e->loc, "range upper bound");
-      else if (b == Builtin::Knn) requireType(ts[2], tc_.i64Ty(), e->loc, "knn k");
+      requireType(e->args[1], coord, e->loc, "query coordinate");
+      if (b == Builtin::Range) requireType(e->args[2], coord, e->loc, "range upper bound");
+      else if (b == Builtin::Knn) requireType(e->args[2], tc_.i64Ty(), e->loc, "knn k");
       else numeric(2);
       return e->ty = iter;
     }
@@ -1213,7 +1249,7 @@ const Type* Sema::checkCall(Expr* e) {
     return e->ty = it->second->ret;
   }
   for (std::size_t i = 0; i < ts.size(); ++i)
-    requireType(ts[i], it->second->params[i], e->args[i]->loc,
+    requireType(e->args[i], it->second->params[i], e->args[i]->loc,
                 "argument " + std::to_string(i + 1) + " of '" +
                     std::string(e->sval) + "'");
   return e->ty = it->second->ret;
@@ -1230,16 +1266,12 @@ void Sema::checkStmt(Stmt* s, const Type* retTy, bool& hasReturn) {
     case StmtKind::Let:
     case StmtKind::VarDecl: {
       if (s->init) {
-        const Type* t = checkExpr(s->init);
-        requireType(t, s->declaredType, s->loc,
+        checkExpr(s->init);
+        // requireType(Expr*) records the declared aggregate type on the
+        // literal, so lowering emits f64 stores for Tensor<f64,N> even when
+        // every element was an integer literal (inferred as Coord<N>).
+        requireType(s->init, s->declaredType, s->loc,
                     "initializer of '" + std::string(s->name) + "'");
-        // Record the intended storage type on aggregate literals so lowering
-        // emits f64 stores for Tensor<f64,N> even when every element was an
-        // integer literal (inferred as Coord<N>).
-        if (s->declaredType->isAggregate() &&
-            s->init->kind == ExprKind::Aggregate && t->kind != TK::Error &&
-            assignable(s->declaredType, t))
-          s->init->ty = s->declaredType;
       }
       if (lookup(s->name) && scopes_.back().count(s->name)) {
         d_.error(s->loc, "redeclaration of '" + std::string(s->name) + "'");
@@ -1250,7 +1282,7 @@ void Sema::checkStmt(Stmt* s, const Type* retTy, bool& hasReturn) {
     }
     case StmtKind::Assign: {
       const Type* lt = checkExpr(s->lhs);
-      const Type* rt = checkExpr(s->rhs);
+      checkExpr(s->rhs);
       if (s->lhs->kind == ExprKind::Var) {
         VarBinding* b = lookup(s->lhs->sval);
         if (!b) return;
@@ -1264,7 +1296,7 @@ void Sema::checkStmt(Stmt* s, const Type* retTy, bool& hasReturn) {
         d_.error(s->lhs->loc, "expression is not assignable");
         return;
       }
-      requireType(rt, lt, s->loc, "assignment");
+      requireType(s->rhs, lt, s->loc, "assignment");
       return;
     }
     case StmtKind::If: {
@@ -1328,8 +1360,8 @@ void Sema::checkStmt(Stmt* s, const Type* retTy, bool& hasReturn) {
       } else if (!s->rhs) {
         d_.error(s->loc, "non-void function must return a value");
       } else {
-        const Type* t = checkExpr(s->rhs);
-        requireType(t, retTy, s->loc, "return value");
+        checkExpr(s->rhs);
+        requireType(s->rhs, retTy, s->loc, "return value");
       }
       hasReturn = true;
       return;
